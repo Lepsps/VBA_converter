@@ -5,7 +5,7 @@ REM Запускать в командной строке Windows из этой 
 pip install -r requirements.txt pyinstaller
 if errorlevel 1 goto :error
 
-pyinstaller --noconfirm --onefile --windowed --name "VBAConverter" main.py
+pyinstaller --noconfirm --onefile --windowed --name "VBAConverter" --icon "icon\app_icon.ico" main.py
 if errorlevel 1 goto :error
 
 echo.

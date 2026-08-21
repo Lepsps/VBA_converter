@@ -106,7 +106,11 @@ python main.py
 build_exe.bat
 ```
 
-Готовый `VBAConverter.exe` появится в папке `dist`.
+Готовый `VBAConverter.exe` появится в папке `dist`, с иконкой из
+`icon/app_icon.ico`. Если захотите сменить исходную картинку — положите новый
+PNG в `icon/`, поправьте `SOURCE_PNG` в `tools/generate_icon.py` и
+перезапустите его (`env\Scripts\python tools\generate_icon.py`), чтобы
+пересобрать `.ico` со всеми размерами (16–256 px).
 
 ## Структура проекта
 
@@ -121,6 +125,8 @@ vba_converter/
 ├── config.py              # загрузка/сохранение настроек
 ├── desktop_utils.py       # определение пути к рабочему столу
 ├── style.py                # палитра, QSS-стили, визуальные хелперы
+├── icon/                    # исходник иконки (PNG) и собранный app_icon.ico
+├── tools/generate_icon.py    # генератор многоразмерного app_icon.ico из PNG
 ├── requirements.txt
 └── build_exe.bat
 ```
