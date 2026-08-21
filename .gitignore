@@ -1,3 +1,10 @@
 /_pycache__
 .env
 /env
+.claude
+.gemini
+.codebuddy
+.qoder
+.mcp.json
+opencode.jsonc
+.code-review-graph/

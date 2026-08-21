@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Literal
@@ -34,7 +36,11 @@ _TARGET_INFO = {
             "Range, ActiveDocument). Воспроизведи текст, абзацы, заголовки, "
             "таблицы (Tables.Add) и базовое форматирование (жирный, курсив, "
             "размер и название шрифта, выравнивание) так, как это выглядит на "
-            "исходном изображении/PDF."
+            "исходном изображении/PDF. Если приложено несколько файлов/страниц, "
+            "ОБЯЗАТЕЛЬНО перенеси содержимое КАЖДОЙ из них без исключения и "
+            "вставляй между страницами разрыв страницы "
+            "(Selection.InsertBreak Type:=wdPageBreak) — так итоговый документ "
+            "будет содержать столько же страниц, сколько было в источнике."
         ),
     },
     "excel": {
@@ -45,10 +51,52 @@ _TARGET_INFO = {
             "Используй объектную модель Excel (Workbooks.Add, объект Worksheets, "
             "диапазоны Range/Cells). Воспроизведи структуру таблицы: значения "
             "ячеек, объединения (Merge), границы (Borders), жирный шрифт для "
-            "заголовков и, при необходимости, простые формулы."
+            "заголовков и, при необходимости, простые формулы. Если приложено "
+            "несколько файлов/страниц, ОБЯЗАТЕЛЬНО перенеси содержимое КАЖДОЙ из "
+            "них без исключения: если страницы — это независимые таблицы, "
+            "выноси каждую на отдельный лист (Worksheets.Add) с понятным именем "
+            "(например, «Страница 1», «Страница 2»); если это продолжение одной "
+            "таблицы — переноси их одну под другой на одном листе."
         ),
     },
 }
+
+# Правила безопасной генерации VBA-кода — вынесены отдельно, так как их
+# нарушение (в первую очередь п.1, буквальные переносы строк внутри строковых
+# литералов) — самая частая причина синтаксических ошибок, которые обрывают
+# выполнение макроса на середине и приводят к тому, что часть страниц
+# исходного документа не попадает в результат.
+_CODE_SAFETY_RULES = (
+    "Критически важные правила синтаксиса VBA (нарушение любого из них "
+    "приводит к ошибке компиляции и обрыву выполнения макроса на середине, "
+    "из-за чего часть содержимого/страниц не воспроизводится):\n"
+    "- НИКОГДА не помещай буквальный перенос строки (реальный символ новой "
+    "строки) внутри строкового литерала в двойных кавычках — VBA не "
+    "допускает многострочные строки. Если исходный текст в документе "
+    "переносится на новую строку/абзац, добавляй его ОТДЕЛЬНЫМИ операторами "
+    "(например, несколько вызовов Selection.TypeText / Selection.TypeParagraph "
+    "или отдельные элементы Paragraphs), либо склеивай части через "
+    "vbCrLf/vbCr как отдельные строковые константы: "
+    "\"Первая строка\" & vbCrLf & \"Вторая строка\" — но никогда не переноси "
+    "сам текст программы посреди кавычек.\n"
+    "- Если в исходном тексте встречается символ двойной кавычки (\"), "
+    "экранируй его удвоением двойной кавычки (\"\") внутри литерала, как "
+    "того требует синтаксис VBA.\n"
+    "- Длинные логические строки кода разбивай на несколько физических строк "
+    "с помощью пробела и подчёркивания в конце строки (\" _\"), но НИКОГДА "
+    "не разрывай таким образом строковый литерал — можно переносить только "
+    "между операторами/операндами вне кавычек (например, после \"&\" или "
+    "перед именем следующего аргумента). Не используй более 24 таких "
+    "переносов подряд для одной логической строки.\n"
+    "- Перед тем как вернуть ответ, мысленно проверь код на "
+    "сбалансированность: каждому Sub соответствует End Sub, каждому With — "
+    "End With, каждому If — End If, каждому For — Next, все строки в "
+    "двойных кавычках корректно открыты и закрыты на той же физической "
+    "строке.\n"
+    "- Обработай ВСЕ приложенные файлы и ВСЕ страницы внутри каждого PDF "
+    "целиком — не останавливайся после первой страницы или первого файла, "
+    "даже если контента много."
+)
 
 _CODE_FENCE_RE = re.compile(r"^```[a-zA-Z]*\n|```$", re.MULTILINE)
 
@@ -84,6 +132,7 @@ def _build_prompt(target: Target) -> str:
         "запуске создаст НОВЫЙ документ и воспроизведёт в нём это "
         "содержимое максимально точно.\n\n"
         f"{info['hint']}\n\n"
+        f"{_CODE_SAFETY_RULES}\n\n"
         "Требования к коду:\n"
         f"1. Код должен быть самодостаточной процедурой `Sub {info['sub_name']}()` "
         "... `End Sub`, которую пользователь сможет вставить в редактор VBA "
@@ -119,6 +168,71 @@ def _is_retryable(exc: Exception) -> bool:
         return True
     text = str(exc).lower()
     return "overloaded" in text or "unavailable" in text or "resource_exhausted" in text
+
+
+# Ключевые слова в тексте ошибки, по которым отказ Gemini считается похожим
+# на проблему с кодировкой/структурой самого PDF-файла (нестандартные PDF от
+# старых сканеров и МФУ иногда используют нестандартные кодовые страницы во
+# внутренних потоках, что часть PDF-парсеров отклоняет).
+_ENCODING_ERROR_KEYWORDS = (
+    "encoding",
+    "utf-8",
+    "utf8",
+    "decode",
+    "codec",
+    "unicode",
+    "invalid character",
+    "cp1251",
+    "windows-1251",
+    " ansi",
+)
+
+
+def _is_encoding_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(keyword in text for keyword in _ENCODING_ERROR_KEYWORDS)
+
+
+def _render_pdf_to_png_pages(pdf_path: Path, dpi: int = 200) -> list[Path]:
+    """Рендерит все страницы PDF в отдельные PNG-файлы без потери данных.
+
+    Запасной путь на случай, если Gemini отклоняет исходный PDF из-за
+    проблем с его текстовой кодировкой/структурой: растровое изображение
+    страницы полностью сохраняет её визуальное содержимое (весь текст и
+    таблицы остаются видны на картинке для распознавания), но не зависит от
+    внутренней кодировки текстовых потоков PDF, которая и вызывала отказ.
+    """
+    try:
+        import pymupdf  # `import fitz` — устаревший алиас в актуальных версиях PyMuPDF.
+    except ImportError as exc:
+        raise GeminiConversionError(
+            "Не установлена библиотека PyMuPDF, необходимая для обхода "
+            "проблемы с кодировкой PDF. Выполните: pip install -r requirements.txt"
+        ) from exc
+
+    out_dir = Path(tempfile.mkdtemp(prefix="vba_pdf_pages_"))
+    zoom = dpi / 72
+    matrix = pymupdf.Matrix(zoom, zoom)
+    image_paths: list[Path] = []
+    try:
+        with pymupdf.open(pdf_path) as document:
+            for page_index in range(document.page_count):
+                page = document.load_page(page_index)
+                pixmap = page.get_pixmap(matrix=matrix)
+                image_path = out_dir / f"{pdf_path.stem}_page{page_index + 1:03d}.png"
+                pixmap.save(image_path)
+                image_paths.append(image_path)
+    except Exception as exc:  # noqa: BLE001
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise GeminiConversionError(
+            f"Не удалось преобразовать {pdf_path.name} в изображения: {exc}"
+        ) from exc
+
+    if not image_paths:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise GeminiConversionError(f"В файле {pdf_path.name} не найдено ни одной страницы.")
+
+    return image_paths
 
 
 def _friendly_error_message(exc: Exception) -> str:
@@ -198,6 +312,11 @@ def convert_files_to_vba(
 
     client = genai.Client(api_key=api_key)
     uploaded_files: list = []
+    # Источник для каждого элемента uploaded_files — сам исходный файл, либо,
+    # если PDF пришлось перерендерить в изображения (см. ниже), путь к
+    # соответствующей странице-картинке. Списки идут параллельно uploaded_files.
+    uploaded_sources: list[Path] = []
+    temp_dirs: list[Path] = []
     try:
         # Все файлы загружаются через Files API и отправляются ОДНИМ запросом —
         # Gemini рассматривает их как страницы одного документа.
@@ -206,10 +325,34 @@ def convert_files_to_vba(
                 progress_callback,
                 f"Загрузка файла {index}/{len(files)}: {file_path.name}…",
             )
-            uploaded_files.append(_upload_one_file(client, file_path))
+            try:
+                uploaded_files.append(_upload_one_file(client, file_path))
+                uploaded_sources.append(file_path)
+            except GeminiConversionError as exc:
+                # Запасной путь только для PDF, отклонённых по причине,
+                # похожей на проблему с кодировкой/структурой файла —
+                # рендерим его страницы в PNG и загружаем их вместо PDF.
+                if file_path.suffix.lower() != ".pdf" or not _is_encoding_error(exc):
+                    raise
+                _notify(
+                    progress_callback,
+                    f"Файл {file_path.name} отклонён Gemini (похоже на "
+                    "проблему с кодировкой PDF) — конвертирую страницы в "
+                    "изображения без потери данных…",
+                )
+                page_images = _render_pdf_to_png_pages(file_path)
+                temp_dirs.append(page_images[0].parent)
+                for page_index, image_path in enumerate(page_images, start=1):
+                    _notify(
+                        progress_callback,
+                        f"Загрузка страницы {page_index}/{len(page_images)} "
+                        f"файла {file_path.name}…",
+                    )
+                    uploaded_files.append(_upload_one_file(client, image_path))
+                    uploaded_sources.append(image_path)
 
         input_parts: list[dict] = []
-        for uploaded_file, original_path in zip(uploaded_files, files):
+        for uploaded_file, original_path in zip(uploaded_files, uploaded_sources):
             mime_type = getattr(uploaded_file, "mime_type", None) or _guess_mime_type(original_path)
             part_type = "image" if mime_type.startswith("image/") else "document"
             input_parts.append(
@@ -231,6 +374,9 @@ def convert_files_to_vba(
                 client.files.delete(name=uploaded_file.name)
             except Exception:  # noqa: BLE001 - удаление лучше не критично
                 pass
+        # Удаляем локальные временные PNG, созданные при рендере "проблемных" PDF.
+        for temp_dir in temp_dirs:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     text = getattr(interaction, "output_text", None)
     if not text:

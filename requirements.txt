@@ -2,3 +2,11 @@ PyQt6>=6.6
 # Нужна свежая версия SDK с Interactions API (client.interactions.create) —
 # проверено на 2.18.0. При проблемах выполните: pip install --upgrade google-genai
 google-genai>=2.18.0
+# Запасной путь для PDF, которые Gemini отклоняет из-за проблем с кодировкой/
+# структурой файла: рендерим страницы такого PDF в PNG (без потери данных) и
+# отправляем их вместо исходного PDF. Импортируется как `pymupdf`.
+PyMuPDF>=1.24
+# COM-автоматизация Word/Excel: программный запуск сгенерированного VBA-кода
+# и сохранение готового .docx/.xlsx. Работает только на Windows (только там
+# и устанавливается), см. office_automation.py.
+pywin32>=306; sys_platform == "win32"
