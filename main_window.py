@@ -23,11 +23,11 @@ from PyQt6.QtWidgets import (
 )
 
 from config import AppConfig, load_config, save_config
+from conversion_pipeline import AutoConvertResult
 from desktop_utils import get_desktop_dir
-from office_automation import is_supported as automation_is_supported
 from settings_dialog import SettingsDialog
 from style import apply_shadow, make_emoji_icon, status_pill_style, step_badge_style
-from workers import ConvertWorker, OfficeAutomationWorker
+from workers import AutoConvertWorker
 
 # Шаги инструкции, которая показывается в главном окне под списком файлов.
 _GUIDE_STEPS = [
@@ -59,8 +59,7 @@ class MainWindow(QMainWindow):
 
         self.config: AppConfig = load_config()
         self.attached_files: list[Path] = []
-        self.worker: ConvertWorker | None = None
-        self.office_worker: OfficeAutomationWorker | None = None
+        self.worker: AutoConvertWorker | None = None
 
         self._build_ui()
         self._refresh_files_ui()
@@ -241,9 +240,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- helpers
     def _update_buttons_enabled(self) -> None:
         has_files = bool(self.attached_files)
-        busy = (self.worker is not None and self.worker.isRunning()) or (
-            self.office_worker is not None and self.office_worker.isRunning()
-        )
+        busy = self.worker is not None and self.worker.isRunning()
         enabled = has_files and not busy
         self.word_btn.setEnabled(enabled)
         self.excel_btn.setEnabled(enabled)
@@ -344,24 +341,6 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Нет файлов", "Прикрепите PDF или JPG файлы.")
             return
 
-        self._set_status("Подготовка запроса…", "busy")
-        self.worker = ConvertWorker(
-            self.config.api_key, self.config.model, list(self.attached_files), target
-        )
-        self.worker.progress.connect(lambda msg: self._set_status(msg, "busy"))
-        self.worker.finished_ok.connect(lambda code: self._on_conversion_done(code, target))
-        self.worker.finished_error.connect(self._on_conversion_error)
-        self.worker.finished.connect(self._update_buttons_enabled)
-        self.worker.start()
-        self._update_buttons_enabled()
-
-    def _on_conversion_error(self, message: str) -> None:
-        self._set_status("Ошибка при конвертации", "error")
-        self.statusBar().showMessage("Ошибка", 5000)
-        QMessageBox.critical(self, "Ошибка конвертации", message)
-
-    def _on_conversion_done(self, code: str, target: str) -> None:
-        self.statusBar().showMessage("Готово", 5000)
         output_dir = Path(self.config.output_dir) if self.config.output_dir else get_desktop_dir()
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -372,8 +351,30 @@ class MainWindow(QMainWindow):
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         label = _TARGET_LABELS[target]
         code_path = output_dir / f"VBA_{label}_{timestamp}.txt"
+        office_path = output_dir / f"VBA_{label}_{timestamp}{_TARGET_EXTENSIONS[target]}"
+
+        self._set_status("Подготовка запроса…", "busy")
+        self.worker = AutoConvertWorker(
+            self.config.api_key, self.config.model, list(self.attached_files), target, office_path
+        )
+        self.worker.progress.connect(lambda msg: self._set_status(msg, "busy"))
+        self.worker.finished_ok.connect(lambda result: self._on_auto_convert_done(result, code_path))
+        self.worker.finished_error.connect(self._on_conversion_error)
+        self.worker.finished.connect(self._update_buttons_enabled)
+        self.worker.start()
+        self._update_buttons_enabled()
+
+    def _on_conversion_error(self, message: str) -> None:
+        self._set_status("Ошибка при конвертации", "error")
+        self.statusBar().showMessage("Ошибка", 5000)
+        QMessageBox.critical(self, "Ошибка конвертации", message)
+
+    def _on_auto_convert_done(self, result: AutoConvertResult, code_path: Path) -> None:
+        # code — это последняя опробованная версия (после возможных
+        # автоисправлений через Gemini, см. conversion_pipeline) — сохраняем
+        # именно её, она полезнее пользователю, чем исходная неудачная.
         try:
-            code_path.write_text(code, encoding="utf-8")
+            code_path.write_text(result.code, encoding="utf-8")
         except OSError as exc:
             self._set_status("Ошибка при конвертации", "error")
             QMessageBox.critical(
@@ -381,7 +382,16 @@ class MainWindow(QMainWindow):
             )
             return
 
-        if not automation_is_supported():
+        if result.office_path is not None:
+            self._set_status("Готово ✅", "success")
+            self.statusBar().showMessage("Готово", 5000)
+            self._show_result_dialog(
+                result.office_path,
+                extra_note=f"Исходный код VBA также сохранён отдельно:\n{code_path}",
+            )
+            return
+
+        if result.automation_error is None:
             # Автоматическое выполнение VBA доступно только на Windows с
             # установленным Office (см. office_automation.is_supported) —
             # без этого ограничиваемся прежним поведением: только .txt с
@@ -390,34 +400,11 @@ class MainWindow(QMainWindow):
             self._show_result_dialog(code_path)
             return
 
-        office_path = output_dir / f"VBA_{label}_{timestamp}{_TARGET_EXTENSIONS[target]}"
-        self._set_status(f"Выполняю код в {_TARGET_LABELS[target]}…", "busy")
-        self.office_worker = OfficeAutomationWorker(code, target, office_path)
-        self.office_worker.finished_ok.connect(
-            lambda saved_path: self._on_office_automation_done(saved_path, code_path)
-        )
-        self.office_worker.finished_error.connect(
-            lambda message, partial: self._on_office_automation_error(message, partial, code_path)
-        )
-        self.office_worker.finished.connect(self._update_buttons_enabled)
-        self.office_worker.start()
-        self._update_buttons_enabled()
-
-    def _on_office_automation_done(self, office_path: Path, code_path: Path) -> None:
-        self._set_status("Готово ✅", "success")
-        self.statusBar().showMessage("Готово", 5000)
-        self._show_result_dialog(
-            office_path, extra_note=f"Исходный код VBA также сохранён отдельно:\n{code_path}"
-        )
-
-    def _on_office_automation_error(
-        self, message: str, partial_path: Path | None, code_path: Path
-    ) -> None:
         self._set_status("Выполнено с ошибкой ⚠️", "error")
         self.statusBar().showMessage("Готово с ошибкой", 5000)
-        detail = message
-        if partial_path is not None:
-            detail += f"\n\nЧастично сформированный файл всё же сохранён:\n{partial_path}"
+        detail = result.automation_error
+        if result.partial_path is not None:
+            detail += f"\n\nЧастично сформированный файл всё же сохранён:\n{result.partial_path}"
         detail += (
             f"\n\nКод VBA сохранён отдельно — его можно вставить в редактор "
             f"VBA вручную (Alt+F11 → Insert → Module → F5):\n{code_path}"

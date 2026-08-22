@@ -178,6 +178,31 @@ def _build_prompt(target: Target) -> str:
     )
 
 
+def _build_repair_prompt(code: str, target: Target, error_message: str) -> str:
+    info = _TARGET_INFO[target]
+    return (
+        "Ты — эксперт по VBA-макросам для Microsoft Office. Ранее ты "
+        f"сгенерировал следующий VBA-код для {info['app_name']}, но при "
+        "попытке его реально выполнить в приложении возникла ошибка.\n\n"
+        "Код:\n"
+        f"{code}\n\n"
+        "Текст ошибки при выполнении:\n"
+        f"{error_message}\n\n"
+        "Проанализируй код, найди причину именно ЭТОЙ ошибки (чаще всего "
+        "это использование несуществующего свойства/метода объектной "
+        "модели или нарушение синтаксиса VBA) и верни ИСПРАВЛЕННУЮ, "
+        "ПОЛНУЮ версию кода целиком — всю процедуру от Sub до End Sub, а "
+        "не только фрагмент. Не переписывай остальную логику и "
+        "форматирование без необходимости — исправь именно то, что "
+        "вызывает эту ошибку.\n\n"
+        f"{_CODE_SAFETY_RULES}\n\n"
+        f"Типичные ошибки именно в {info['app_name']}, которых нужно избегать:\n"
+        f"{info['pitfalls']}\n\n"
+        "В ответе верни ТОЛЬКО код VBA — без markdown-разметки (без "
+        "```), без пояснений до или после кода."
+    )
+
+
 def _extract_status_code(exc: Exception) -> int | None:
     for attr in ("code", "status_code"):
         value = getattr(exc, attr, None)
@@ -444,5 +469,42 @@ def convert_files_to_vba(
     text = getattr(interaction, "output_text", None)
     if not text:
         raise GeminiConversionError("Gemini вернул пустой ответ. Попробуйте ещё раз.")
+
+    return _CODE_FENCE_RE.sub("", text).strip()
+
+
+def repair_vba_code(
+    api_key: str,
+    model: str,
+    code: str,
+    target: Target,
+    error_message: str,
+    progress_callback: ProgressCallback | None = None,
+) -> str:
+    """Просит Gemini исправить ранее сгенерированный VBA-код по тексту
+    реальной ошибки его выполнения в Word/Excel.
+
+    В отличие от convert_files_to_vba, это текстовый follow-up запрос без
+    вложений — файлы уже не нужны, у нас есть и код, и точная ошибка."""
+    if not api_key:
+        raise GeminiConversionError("Не указан API-ключ Gemini. Откройте Настройки.")
+
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise GeminiConversionError(
+            "Не установлена библиотека google-genai. Выполните: "
+            "pip install -r requirements.txt"
+        ) from exc
+
+    client = genai.Client(api_key=api_key)
+    input_parts = [{"type": "text", "text": _build_repair_prompt(code, target, error_message)}]
+
+    _notify(progress_callback, "Прошу Gemini исправить код…")
+    interaction = _create_interaction_with_retry(client, model, input_parts, progress_callback)
+
+    text = getattr(interaction, "output_text", None)
+    if not text:
+        raise GeminiConversionError("Gemini вернул пустой ответ при попытке исправить код.")
 
     return _CODE_FENCE_RE.sub("", text).strip()

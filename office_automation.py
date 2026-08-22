@@ -54,11 +54,22 @@ _TARGET_APP_INFO = {
 class OfficeAutomationError(RuntimeError):
     """Не удалось программно выполнить VBA-код и/или сохранить готовый файл."""
 
-    def __init__(self, message: str, partial_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        partial_path: Path | None = None,
+        is_code_error: bool = False,
+    ) -> None:
         super().__init__(message)
         # Если не None — документ всё же удалось сохранить (возможно, не до
         # конца заполненным), несмотря на ошибку при выполнении макроса.
         self.partial_path = partial_path
+        # True только если причина — реальная ошибка выполнения/компиляции
+        # САМОГО сгенерированного VBA-кода (т.е. VBA-код вызвал run_error) —
+        # такую ошибку осмысленно пробовать чинить повторной генерацией кода.
+        # False для проблем окружения (не включён доступ к VBA-проекту, нет
+        # Office и т.п.) — там дело не в коде, повторная генерация не поможет.
+        self.is_code_error = is_code_error
 
 
 def is_supported() -> bool:
@@ -147,7 +158,9 @@ def _run_office_app(target: Target, code: str, output_path: Path) -> Path:
             result_document = getattr(app, info["active_attr"])
         except Exception as exc:  # noqa: BLE001
             if run_error is not None:
-                raise OfficeAutomationError(_friendly_automation_error(run_error)) from run_error
+                raise OfficeAutomationError(
+                    _friendly_automation_error(run_error), is_code_error=True
+                ) from run_error
             raise OfficeAutomationError(_friendly_automation_error(exc)) from exc
 
         # Независимо от того, успел ли макрос сам сохранить файл (см. п.5
@@ -159,14 +172,18 @@ def _run_office_app(target: Target, code: str, output_path: Path) -> Path:
             save_method(str(output_path), **{info["format_kwarg"]: info["format_value"]})
         except Exception as save_exc:  # noqa: BLE001
             if run_error is not None:
-                raise OfficeAutomationError(_friendly_automation_error(run_error)) from run_error
+                raise OfficeAutomationError(
+                    _friendly_automation_error(run_error), is_code_error=True
+                ) from run_error
             raise OfficeAutomationError(_friendly_automation_error(save_exc)) from save_exc
 
         if run_error is not None:
             # Сохранить успели, но макрос оборвался с ошибкой раньше своего
             # конца — содержимое файла может быть неполным, предупреждаем.
             raise OfficeAutomationError(
-                _friendly_automation_error(run_error), partial_path=output_path
+                _friendly_automation_error(run_error),
+                partial_path=output_path,
+                is_code_error=True,
             )
         return output_path
     finally:

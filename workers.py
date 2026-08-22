@@ -1,16 +1,21 @@
-"""Фоновый поток для обращения к Gemini API без блокировки интерфейса."""
+"""Фоновый поток для полного цикла автоконвертации без блокировки интерфейса."""
 from __future__ import annotations
 
 from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from gemini_client import GeminiConversionError, Target, convert_files_to_vba
-from office_automation import OfficeAutomationError, build_office_file
+from conversion_pipeline import AutoConvertResult, run_auto_convert
+from gemini_client import GeminiConversionError, Target
 
 
-class ConvertWorker(QThread):
-    finished_ok = pyqtSignal(str)
+class AutoConvertWorker(QThread):
+    """Генерирует VBA-код через Gemini и, если доступна COM-автоматизация,
+    выполняет его в реальном Word/Excel с автоматическим исправлением кода
+    при ошибках выполнения (см. conversion_pipeline.run_auto_convert) —
+    без блокировки интерфейса."""
+
+    finished_ok = pyqtSignal(object)  # AutoConvertResult
     finished_error = pyqtSignal(str)
     progress = pyqtSignal(str)
 
@@ -20,6 +25,7 @@ class ConvertWorker(QThread):
         model: str,
         files: list[Path],
         target: Target,
+        office_output_path: Path,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -27,14 +33,16 @@ class ConvertWorker(QThread):
         self._model = model
         self._files = files
         self._target = target
+        self._office_output_path = office_output_path
 
     def run(self) -> None:
         try:
-            code = convert_files_to_vba(
+            result: AutoConvertResult = run_auto_convert(
                 self._api_key,
                 self._model,
                 self._files,
                 self._target,
+                self._office_output_path,
                 progress_callback=self.progress.emit,
             )
         except GeminiConversionError as exc:
@@ -42,28 +50,4 @@ class ConvertWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             self.finished_error.emit(f"Непредвиденная ошибка: {exc}")
         else:
-            self.finished_ok.emit(code)
-
-
-class OfficeAutomationWorker(QThread):
-    """Выполняет сгенерированный VBA-код в реальном Word/Excel через COM и
-    сохраняет готовый .docx/.xlsx — без блокировки интерфейса."""
-
-    finished_ok = pyqtSignal(Path)
-    finished_error = pyqtSignal(str, object)  # (сообщение, partial_path: Path | None)
-
-    def __init__(self, code: str, target: Target, output_path: Path, parent=None) -> None:
-        super().__init__(parent)
-        self._code = code
-        self._target = target
-        self._output_path = output_path
-
-    def run(self) -> None:
-        try:
-            saved_path = build_office_file(self._code, self._target, self._output_path)
-        except OfficeAutomationError as exc:
-            self.finished_error.emit(str(exc), exc.partial_path)
-        except Exception as exc:  # noqa: BLE001
-            self.finished_error.emit(f"Непредвиденная ошибка автоматизации: {exc}", None)
-        else:
-            self.finished_ok.emit(saved_path)
+            self.finished_ok.emit(result)
