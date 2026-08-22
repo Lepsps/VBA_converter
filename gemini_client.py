@@ -251,21 +251,57 @@ def _notify(callback: ProgressCallback | None, message: str) -> None:
         callback(message)
 
 
+def _has_non_ascii(text: str) -> bool:
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _ascii_safe_upload_path(file_path: Path) -> Path:
+    """Возвращает путь для передачи в client.files.upload().
+
+    Если имя файла не-ASCII (например, кириллица) — возвращает временную
+    копию с синтетическим ASCII-именем, иначе исходный путь без изменений.
+
+    Библиотека google-genai кладёт `os.path.basename(file)` напрямую в
+    HTTP-заголовок `X-Goog-Upload-File-Name` без экранирования (см.
+    google/genai/_extra_utils.py, prepare_resumable_upload). HTTP-заголовки
+    должны быть ASCII, поэтому не-ASCII имя файла ломает запрос ещё до
+    отправки в Gemini — с ошибкой вида `'ascii' codec can't encode
+    characters...`, которая выглядит как проблема кодировки содержимого
+    файла, но на самом деле вообще не связана с содержимым.
+    """
+    if not _has_non_ascii(file_path.name):
+        return file_path
+    temp_dir = Path(tempfile.mkdtemp(prefix="vba_ascii_upload_"))
+    safe_path = temp_dir / f"upload{file_path.suffix.lower()}"
+    shutil.copyfile(file_path, safe_path)
+    return safe_path
+
+
 def _upload_one_file(client, file_path: Path):
-    last_error: Exception | None = None
-    for attempt in range(1, _MAX_ATTEMPTS + 1):
-        try:
-            return client.files.upload(file=str(file_path))
-        except Exception as exc:  # noqa: BLE001
-            last_error = exc
-            if attempt < _MAX_ATTEMPTS and _is_retryable(exc):
-                time.sleep(_BASE_DELAY_SECONDS * attempt)
-                continue
-            raise GeminiConversionError(
-                f"Не удалось загрузить файл {file_path.name}: "
-                f"{_friendly_error_message(exc)}"
-            ) from exc
-    raise GeminiConversionError(f"Не удалось загрузить файл {file_path.name}")
+    upload_path = _ascii_safe_upload_path(file_path)
+    temp_dir = upload_path.parent if upload_path != file_path else None
+    try:
+        last_error: Exception | None = None
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            try:
+                return client.files.upload(file=str(upload_path))
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if attempt < _MAX_ATTEMPTS and _is_retryable(exc):
+                    time.sleep(_BASE_DELAY_SECONDS * attempt)
+                    continue
+                raise GeminiConversionError(
+                    f"Не удалось загрузить файл {file_path.name}: "
+                    f"{_friendly_error_message(exc)}"
+                ) from exc
+        raise GeminiConversionError(f"Не удалось загрузить файл {file_path.name}")
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _create_interaction_with_retry(client, model: str, input_parts: list, progress: ProgressCallback | None):
