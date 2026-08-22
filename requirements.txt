@@ -1,4 +1,4 @@
-PyQt6>=6.6
+﻿PyQt6>=6.6
 # Нужна свежая версия SDK с Interactions API (client.interactions.create) —
 # проверено на 2.18.0. При проблемах выполните: pip install --upgrade google-genai
 google-genai>=2.18.0
