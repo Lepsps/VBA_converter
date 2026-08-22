@@ -33,6 +33,7 @@ _TARGET_APP_INFO = {
     "word": {
         "prog_id": "Word.Application",
         "collection_attr": "Documents",
+        "active_attr": "ActiveDocument",
         "save_method": "SaveAs2",
         "format_kwarg": "FileFormat",
         "format_value": 12,  # wdFormatXMLDocument (.docx)
@@ -41,6 +42,7 @@ _TARGET_APP_INFO = {
     "excel": {
         "prog_id": "Excel.Application",
         "collection_attr": "Workbooks",
+        "active_attr": "ActiveWorkbook",
         "save_method": "SaveAs",
         "format_kwarg": "FileFormat",
         "format_value": 51,  # xlOpenXMLWorkbook (.xlsx)
@@ -120,22 +122,39 @@ def _run_office_app(target: Target, code: str, output_path: Path) -> Path:
     app.Visible = False
     app.DisplayAlerts = info["alerts_value"]
 
-    document = None
+    host_document = None
+    result_document = None
     try:
-        document = getattr(app, info["collection_attr"]).Add()
+        # Документ-носитель нужен только для того, чтобы было куда вставить
+        # VBA-модуль перед запуском — сам сгенерированный макрос, по
+        # инструкции в промпте (см. gemini_client.py, п.2 требований),
+        # самодостаточен и создаёт СВОЙ НОВЫЙ документ/книгу с нуля
+        # (Documents.Add/Workbooks.Add внутри Sub), а не пишет в host_document.
+        host_document = getattr(app, info["collection_attr"]).Add()
         try:
-            vb_project = document.VBProject
+            vb_project = host_document.VBProject
         except Exception as exc:  # noqa: BLE001
             raise OfficeAutomationError(_friendly_automation_error(exc)) from exc
 
         run_error = _add_and_run_macro(vb_project, app, code, target)
 
+        # После запуска активным становится именно тот документ, который
+        # реально создал и заполнил макрос (или host_document, если модель
+        # не последовала инструкции и писала прямо в него) — в обоих
+        # случаях это правильный объект для сохранения, в отличие от
+        # host_document, который мы создали заранее вслепую.
+        try:
+            result_document = getattr(app, info["active_attr"])
+        except Exception as exc:  # noqa: BLE001
+            if run_error is not None:
+                raise OfficeAutomationError(_friendly_automation_error(run_error)) from run_error
+            raise OfficeAutomationError(_friendly_automation_error(exc)) from exc
+
         # Независимо от того, успел ли макрос сам сохранить файл (см. п.5
         # промпта в gemini_client.py — он всегда пытается сделать SaveAs),
-        # мы принудительно сохраняем документ туда, куда нужно приложению:
-        # у нас есть живая ссылка на объект, который правил макрос, поэтому
-        # это надёжнее, чем полагаться на относительный путь внутри VBA.
-        save_method = getattr(document, info["save_method"])
+        # мы принудительно сохраняем результат туда, куда нужно приложению:
+        # относительный путь внутри самого VBA ненадёжен и нам неизвестен.
+        save_method = getattr(result_document, info["save_method"])
         try:
             save_method(str(output_path), **{info["format_kwarg"]: info["format_value"]})
         except Exception as save_exc:  # noqa: BLE001
@@ -151,11 +170,16 @@ def _run_office_app(target: Target, code: str, output_path: Path) -> Path:
             )
         return output_path
     finally:
-        if document is not None:
-            try:
-                document.Close(SaveChanges=False)
-            except Exception:  # noqa: BLE001
-                pass
+        # host_document и result_document могут оказаться одним и тем же
+        # документом (если макрос писал прямо в носитель) — тогда второй
+        # Close() просто получит ошибку на уже закрытый объект, которую мы
+        # здесь же и глушим, это ожидаемо и не является проблемой.
+        for doc in (result_document, host_document):
+            if doc is not None:
+                try:
+                    doc.Close(SaveChanges=False)
+                except Exception:  # noqa: BLE001
+                    pass
         try:
             app.Quit()
         except Exception:  # noqa: BLE001
