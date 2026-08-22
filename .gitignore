@@ -1,7 +1,11 @@
 /_pycache__
 .env
 /env
-/build
-/dist
-VBAConverter.spec
-build_exe.bat
+.claude
+.gemini
+.codebuddy
+.qoder
+.mcp.json
+opencode.jsonc
+.code-review-graph/
+troubles/
