@@ -23,10 +23,11 @@ from PyQt6.QtWidgets import (
 )
 
 from config import AppConfig, load_config, save_config
+from conversion_pipeline import AutoConvertResult
 from desktop_utils import get_desktop_dir
 from settings_dialog import SettingsDialog
 from style import apply_shadow, make_emoji_icon, status_pill_style, step_badge_style
-from workers import ConvertWorker
+from workers import AutoConvertWorker
 
 # Шаги инструкции, которая показывается в главном окне под списком файлов.
 _GUIDE_STEPS = [
@@ -44,6 +45,7 @@ FILE_FILTER = "PDF и изображения (*.pdf *.jpg *.jpeg);;Все фай
 ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg"}
 
 _TARGET_LABELS = {"word": "Word", "excel": "Excel"}
+_TARGET_EXTENSIONS = {"word": ".docx", "excel": ".xlsx"}
 _FILE_ICONS = {".pdf": "📄", ".jpg": "🖼️", ".jpeg": "🖼️"}
 
 
@@ -57,7 +59,7 @@ class MainWindow(QMainWindow):
 
         self.config: AppConfig = load_config()
         self.attached_files: list[Path] = []
-        self.worker: ConvertWorker | None = None
+        self.worker: AutoConvertWorker | None = None
 
         self._build_ui()
         self._refresh_files_ui()
@@ -339,12 +341,24 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Нет файлов", "Прикрепите PDF или JPG файлы.")
             return
 
+        output_dir = Path(self.config.output_dir) if self.config.output_dir else get_desktop_dir()
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            output_dir = get_desktop_dir()
+            output_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        label = _TARGET_LABELS[target]
+        code_path = output_dir / f"VBA_{label}_{timestamp}.txt"
+        office_path = output_dir / f"VBA_{label}_{timestamp}{_TARGET_EXTENSIONS[target]}"
+
         self._set_status("Подготовка запроса…", "busy")
-        self.worker = ConvertWorker(
-            self.config.api_key, self.config.model, list(self.attached_files), target
+        self.worker = AutoConvertWorker(
+            self.config.api_key, self.config.model, list(self.attached_files), target, office_path
         )
         self.worker.progress.connect(lambda msg: self._set_status(msg, "busy"))
-        self.worker.finished_ok.connect(lambda code: self._on_conversion_done(code, target))
+        self.worker.finished_ok.connect(lambda result: self._on_auto_convert_done(result, code_path))
         self.worker.finished_error.connect(self._on_conversion_error)
         self.worker.finished.connect(self._update_buttons_enabled)
         self.worker.start()
@@ -355,34 +369,56 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ошибка", 5000)
         QMessageBox.critical(self, "Ошибка конвертации", message)
 
-    def _on_conversion_done(self, code: str, target: str) -> None:
-        self._set_status("Готово ✅", "success")
-        self.statusBar().showMessage("Готово", 5000)
-        output_dir = Path(self.config.output_dir) if self.config.output_dir else get_desktop_dir()
+    def _on_auto_convert_done(self, result: AutoConvertResult, code_path: Path) -> None:
+        # code — это последняя опробованная версия (после возможных
+        # автоисправлений через Gemini, см. conversion_pipeline) — сохраняем
+        # именно её, она полезнее пользователю, чем исходная неудачная.
         try:
-            output_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            output_dir = get_desktop_dir()
-            output_dir.mkdir(parents=True, exist_ok=True)
-
-        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        label = _TARGET_LABELS[target]
-        file_path = output_dir / f"VBA_{label}_{timestamp}.txt"
-        try:
-            file_path.write_text(code, encoding="utf-8")
+            code_path.write_text(result.code, encoding="utf-8")
         except OSError as exc:
+            self._set_status("Ошибка при конвертации", "error")
             QMessageBox.critical(
                 self, "Ошибка сохранения", f"Не удалось сохранить файл: {exc}"
             )
             return
 
-        self._show_success_dialog(file_path)
+        if result.office_path is not None:
+            self._set_status("Готово ✅", "success")
+            self.statusBar().showMessage("Готово", 5000)
+            self._show_result_dialog(
+                result.office_path,
+                extra_note=f"Исходный код VBA также сохранён отдельно:\n{code_path}",
+            )
+            return
 
-    def _show_success_dialog(self, file_path: Path) -> None:
+        if result.automation_error is None:
+            # Автоматическое выполнение VBA доступно только на Windows с
+            # установленным Office (см. office_automation.is_supported) —
+            # без этого ограничиваемся прежним поведением: только .txt с
+            # кодом для ручной вставки в редактор VBA.
+            self._set_status("Готово ✅", "success")
+            self._show_result_dialog(code_path)
+            return
+
+        self._set_status("Выполнено с ошибкой ⚠️", "error")
+        self.statusBar().showMessage("Готово с ошибкой", 5000)
+        detail = result.automation_error
+        if result.partial_path is not None:
+            detail += f"\n\nЧастично сформированный файл всё же сохранён:\n{result.partial_path}"
+        detail += (
+            f"\n\nКод VBA сохранён отдельно — его можно вставить в редактор "
+            f"VBA вручную (Alt+F11 → Insert → Module → F5):\n{code_path}"
+        )
+        QMessageBox.warning(self, "Не удалось выполнить VBA автоматически", detail)
+
+    def _show_result_dialog(self, file_path: Path, extra_note: str = "") -> None:
         box = QMessageBox(self)
         box.setWindowTitle("Готово")
         box.setIcon(QMessageBox.Icon.Information)
-        box.setText(f"VBA-код сохранён в файл:\n{file_path}")
+        text = f"Файл сохранён:\n{file_path}"
+        if extra_note:
+            text += f"\n\n{extra_note}"
+        box.setText(text)
         open_folder_btn = box.addButton("Открыть папку", QMessageBox.ButtonRole.ActionRole)
         box.addButton(QMessageBox.StandardButton.Ok)
         box.exec()
